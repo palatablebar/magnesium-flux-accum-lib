@@ -38,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("fuzz", help="Alias for fault-replay")
 
+    sub.add_parser(
+        "grade-trial",
+        aliases=["phase2", "grade-replay", "grade-parity", "trial-replay", "grade-equivalence"],
+        help="Verify multi-grade receipt parity, pinned trial reproducibility after rollback, and receipt policy",
+    )
+
     serve_p = sub.add_parser("serve", help="Start HTTP service")
     serve_p.add_argument("--host", default="127.0.0.1", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -65,6 +71,17 @@ def execute_command(args: argparse.Namespace) -> tuple[int, dict[str, Any] | Non
         coord = SmeltingCoordinator(db_path=args.db_path)
         try:
             report = coord.run_fault_replay()
+            return (0 if report["passed"] else 1, report)
+        finally:
+            coord.close()
+
+    if args.command in (
+        "grade-trial", "phase2", "grade-replay",
+        "grade-parity", "trial-replay", "grade-equivalence",
+    ):
+        coord = SmeltingCoordinator(db_path=args.db_path)
+        try:
+            report = coord.run_phase2_verification()
             return (0 if report["passed"] else 1, report)
         finally:
             coord.close()

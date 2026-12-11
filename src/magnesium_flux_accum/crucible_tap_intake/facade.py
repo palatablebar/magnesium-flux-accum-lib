@@ -123,6 +123,32 @@ class CrucibleTapIntakeService:
             result[hearth_id] = tuple(buckets[hearth_id])
         return result
 
+    def partition_by_alloy_grade(
+        self,
+        records: Sequence[CrucibleTapRecord],
+        *,
+        include_masked: bool = False,
+    ) -> dict[str, tuple[CrucibleTapRecord, ...]]:
+        """Group records by alloy grade in deterministic canonical order.
+
+        Masked purge/non-finite rows are excluded by default so empty crucible and
+        cleaning pads never participate in a grade's assay.
+        """
+        buckets: dict[str, list[CrucibleTapRecord]] = defaultdict(list)
+        for rec in records:
+            if not include_masked and (rec.is_purge_pad or not is_finite_record(rec)):
+                continue
+            grade = (rec.alloy_grade or "AZ91D").strip() or "AZ91D"
+            buckets[grade].append(rec)
+        result: dict[str, tuple[CrucibleTapRecord, ...]] = {}
+        for grade in sorted(buckets.keys()):
+            buckets[grade].sort(key=lambda r: r.canonical_key())
+            result[grade] = tuple(buckets[grade])
+        return result
+
+    # Backwards/name-compatible alias for the grade partition helper.
+    partition_by_grade = partition_by_alloy_grade
+
     def slice_micro_batches(
         self,
         records: Sequence[CrucibleTapRecord],

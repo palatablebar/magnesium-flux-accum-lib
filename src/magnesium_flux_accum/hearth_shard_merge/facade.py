@@ -134,6 +134,37 @@ class HearthShardMergeService:
                 )
         return dict(sorted(merged.items()))
 
+    def build_alloy_grade_accumulators(
+        self,
+        features: Sequence[ScaledTapFeature],
+        verdict: OxideGateVerdict,
+        exclude_isolated: bool = False,
+    ) -> dict[str, dict[str, HearthShardAccumulator]]:
+        """Build ``(alloy_grade, hearth_id)`` isolated accumulator maps in one pass.
+
+        Each grade is reduced independently with the same fixed-grid arithmetic,
+        so interleaved grades on the same holding furnace never share sufficient
+        statistics.
+        """
+        by_grade: dict[str, list[ScaledTapFeature]] = defaultdict(list)
+        for feat in features:
+            by_grade[feat.alloy_grade or "AZ91D"].append(feat)
+        return {
+            grade: self.build_hearth_accumulators(grade_features, verdict, exclude_isolated=exclude_isolated)
+            for grade, grade_features in sorted(by_grade.items())
+        }
+
+    def summarize_alloy_grades(
+        self,
+        grade_maps: Mapping[str, Mapping[str, HearthShardAccumulator]],
+        epoch_version: int,
+    ) -> dict[str, MergedHearthSummary]:
+        """Summarize every grade's per-hearth map into an independent grade summary."""
+        return {
+            grade: self.summarize(hearth_map, epoch_version=epoch_version)
+            for grade, hearth_map in sorted(grade_maps.items())
+        }
+
     def retract_shard(
         self, shard_id: str, base: HearthShardAccumulator, late_shard: HearthShardAccumulator
     ) -> ShardRetractionReceipt:

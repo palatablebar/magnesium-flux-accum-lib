@@ -29,6 +29,7 @@ dross_assay_scaler    oxide_burst_gate           |
                 |
                 v
         alloy_equiv_probe (Level 4)
+        alloy_grade_receipt (Level 4)   <- 牌号分桶回执 / 试算钉扎 / 出回执策略
                 |
                 v
       coordinator / cli / http_api
@@ -61,8 +62,13 @@ dross_assay_scaler    oxide_burst_gate           |
 
 `oxide_burst_gate`、`hearth_shard_merge` 与 `refining_grad_step` 均显式携带并校验 `epoch_version`。当触发版本切换或回滚时，`refining_grad_step` 自动清空并隔离旧代际累积梯度，防止历史配比梯度污染新激活代际。
 
-## 4. 二期演进预留设计
+## 4. 二期演进设计与落地状态
 
-1. **混合动态微批打包对齐**：在 `CrucibleTapRecord` 预留 `alloy_grade` 字段，后续可在 `hearth_shard_merge` 按 `(epoch_version, alloy_grade, hearth_id)` 进行多合金牌号交错微批隔离归约。
-2. **灰度双代际影子回滚隔离**：在 `smelt_epoch_db` 中预留 `shadow_epoch_version` 状态位，允许主代际与影子代际并行接收同一批取样并对比梯度偏移，无需中断在线精炼调度。
-3. **自适应离群炉膛降权与增量对账快照**：在 `OxideVerdict` 中预留连续告警窗口衰减系数接口，并在 `hearth_snapshots` 支持按检查点序列号增量回放对账。
+二期能力已在新增第 8 个子包 `alloy_grade_receipt`（仅 `__init__.py`/`dto.py`/`facade.py` 公共契约）与 `coordinator.py`、`http_api.py`、`cli.py` 的编排扩展中落地，严格保持既有 7 包 DAG 与 v1 数值契约不变：
+
+1. **混合动态微批打包对齐（已落地）**：`CrucibleTapRecord.alloy_grade` 已贯穿接入摘要、`ScaledTapFeature` 与规范键。`AlloyGradeReceiptService.build_from_intake` 在同一次因果水位线截断/掩码/去重后的规范有序活跃序列上按牌号取子序列，对每个牌号独立执行「锚点缩放 → 氧化门控 → `(epoch, grade, hearth)` 24 位定点归约 → 新鲜控制器一步配比」。由于牌号子序列保持全局规范序且定点运算按同一顺序累加，混批中某牌号的化验均值/标准差、梯度、配比权重与 `merged_digest` 和该牌号记录单独整批提交**逐位相同**（测试中最大差为 `0.0`、摘要全等）。清炉/空坩埚/非有限行在接入层即被掩码，按牌号计数但零贡献；`crucible_tap_intake` 新增 `partition_by_alloy_grade`（别名 `partition_by_grade`），`hearth_shard_merge` 新增 `build_alloy_grade_accumulators`/`summarize_alloy_grades` 作为归约层的牌号维度助手。回执同时保留顶层整批字段（旧契约不变；单牌号时与该牌号桶完全一致）与 `alloy_grades`/`grades`/`grade_receipts` 分牌号视图及 `dosing_advice` 配比建议。
+2. **新规试算与回滚可复现（已落地）**：试算由 `compute_trial`/`compute_trial_from_intake` 以显式 `SmeltEpochRule` 快照（请求 `trial_rule`/`trial.rule` 或协调器 `register_trial_rule`/构造器 `default_trial_rule`）执行纯函数流水线，不触碰 `smelt_epoch_db` 激活态与 `refining_grad_step` 生产状态。`TrialCalculation.trial_digest` 是对「规则快照规范 JSON + 接入输入摘要 + 各牌号 `digest_material`（统计量、梯度、配比、归约摘要）」的 SHA-256 钉扎。发布新代际再回滚（或多线程并发提交/回滚）后，用同一记录与规则快照 `reproduce_trial` 必得同一摘要；`commit_key` 幂等重放返回的首份持久化回执也携带同一 `trial_digest`。试算期间顶层在产建议始终按当前激活代际与既有累积器计算，证明「试算归试算、在产建议照旧」。
+3. **换班出回执决策（已落地）**：`ReceiptIssuancePolicy` 是无墙钟依赖的纯策略（时间由 `ReceiptDecisionContext.now_ms` 注入），按「显式模式覆盖 → 偏差复核强制 split → 换班窗口（默认前 5 分钟）merged 早出 → 最大等待 → 整批完成 → 最小记录数 → 继续合并 defer」的固定优先级裁决；每个 `ReceiptDecision` 输出稳定 `reason_codes`、含阈值与实测值的结构化 `basis`、`policy_version` 与中文/英文可读 `rationale`，并嵌入每份 `/taps` 回执的 `receipt_decision` 块且随 `tap_commits.payload_json` 持久化。`ShiftReceiptPlanner` 进一步对一组换班前后微批观测产出确定性的 `PlannedReceipt` 序列（临近换班的微批合并为一张 merged 回执，偏差复核批次单独 split）。HTTP 新增 `POST /api/v1/smelting/receipt-decision`、`/trial`、`/grade-parity`；CLI 新增 `grade-trial`（别名 `phase2`/`grade-replay`），`fault-replay` 末尾追加同一套校验。
+4. **资源与时延保护**：牌号流水线仍是每记录常数趟扫描、聚合状态为 `牌号数 × 炉膛数` 的固定充分统计量；`run_grade_bench` 以 `tracemalloc` 验证大小峰比 `<= 6.0`（实测约 1.5），既有 `cli bench` 热路径未接入牌号/试算额外开销，P95 与线性内存结论保持。`run_phase2_verification` 把牌号等价、清炉零贡献、试算回滚复现、并发重放、策略与移位计划、内存基准汇总为一个 `passed` 闸门并纳入 `fault-replay` 总判定。
+5. **灰度双代际影子回滚隔离（预留）**：`smelt_epoch_db` 已保留 `shadow_epoch_version` 状态位；当前试算快照机制可直接扩展为持久化影子代际与并行影子累积器对比梯度偏移，无需中断在线调度。
+6. **自适应离群炉膛降权与增量对账快照（预留）**：`OxideVerdict` 已含 `adaptive_decay_hint` 与连续告警所需的炉膛状态；`hearth_snapshots` 可按检查点序列号扩展增量回放对账。

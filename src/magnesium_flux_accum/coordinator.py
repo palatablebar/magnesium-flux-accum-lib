@@ -1,12 +1,22 @@
-"""Top-level pipeline coordinator propagating epoch state across all 7 domain modules."""
+"""Top-level pipeline coordinator propagating epoch state across the domain modules."""
 
 from __future__ import annotations
 
 import threading
+import time
 from collections import OrderedDict
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .alloy_equiv_probe import AlloyEquivProbeService, generate_synthetic_taps
+from .alloy_grade_receipt import (
+    AlloyGradeReceiptService,
+    BatchObservation,
+    ReceiptDecisionContext,
+    ReceiptIssuancePolicy,
+    ShiftReceiptPlanner,
+    coerce_rule,
+    generate_multi_grade_taps,
+)
 from .crucible_tap_intake import CrucibleTapIntakeService, CrucibleTapRecord
 from .dross_assay_scaler import DrossAssayScalerService
 from .hearth_shard_merge import HearthShardAccumulator, HearthShardMergeService
@@ -20,7 +30,11 @@ _MAX_RETRACTABLE_HISTORY = 128
 class SmeltingCoordinator:
     """Thread-safe orchestrator for magnesium refining tap alignment and epoch lifecycle."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str = ":memory:",
+        default_trial_rule: SmeltEpochRule | Mapping[str, Any] | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self.db = SmeltEpochDbService(db_path=db_path)
         self.intake = CrucibleTapIntakeService()
@@ -29,6 +43,12 @@ class SmeltingCoordinator:
         self.merge = HearthShardMergeService()
         self.grad = RefiningGradStepService()
         self.probe = AlloyEquivProbeService()
+        self.grade_receipts = AlloyGradeReceiptService()
+        self.receipt_policy = ReceiptIssuancePolicy()
+        self.shift_planner = ShiftReceiptPlanner(self.receipt_policy)
+        self._default_trial_rule: SmeltEpochRule | None = (
+            coerce_rule(default_trial_rule) if default_trial_rule is not None else None
+        )
 
         active_rule = self.db.get_active_rule()
         self._grad_state: RefiningFluxState = self.grad.initial_state(active_rule)
@@ -37,6 +57,15 @@ class SmeltingCoordinator:
         self._latest_watermark_ms: int = 0
         self._last_isolated_hearths: tuple[str, ...] = ()
         self._last_digest: str = ""
+
+    def register_trial_rule(self, trial_rule: SmeltEpochRule | Mapping[str, Any]) -> dict[str, Any]:
+        """Register the pending (not yet active) new-regulation candidate used by default."""
+        rule = coerce_rule(trial_rule)
+        self._default_trial_rule = rule
+        return {
+            "trial_rule": rule.to_dict(),
+            "rule_digest": self.grade_receipts.rule_digest_for(rule),
+        }
 
     def _sync_epoch_isolation(self, active_rule: SmeltEpochRule) -> bool:
         isolated_state, changed = self.grad.isolate_if_epoch_changed(self._grad_state, active_rule)
@@ -54,8 +83,20 @@ class SmeltingCoordinator:
         records: Sequence[CrucibleTapRecord],
         watermark_ms: int,
         exclude_isolated: bool = False,
+        trial_rule: SmeltEpochRule | Mapping[str, Any] | None = None,
+        receipt_mode: str = "auto",
+        receipt_context: Mapping[str, Any] | None = None,
+        now_ms: int | None = None,
     ) -> dict[str, Any]:
-        """Ingest, scale, gate, reduce, step, and checkpoint one batch idempotently."""
+        """Ingest, scale, gate, reduce, step, and checkpoint one batch idempotently.
+
+        The legacy whole-batch receipt fields stay bound to the active epoch and
+        accumulated controller state. Phase-2 additions are computed as pure,
+        grade-isolated full-batch views: ``alloy_grades``/``grades`` carry the
+        per-grade assay and dosing advice, ``trial`` carries a rule-snapshot
+        pinned what-if calculation that never mutates production state, and
+        ``receipt_decision`` records when/which receipt the issuance policy chose.
+        """
         with self._lock:
             existing = self.db.get_commit(commit_key)
             if existing is not None:
@@ -119,6 +160,47 @@ class SmeltingCoordinator:
                 "merged_digest": summary.merged_digest,
                 "intake_digest": intake_res.intake_digest,
             }
+
+            # Phase 2a: grade-isolated assay + dosing advice, each equivalent to
+            # that grade's separate full batch with a fresh controller state.
+            grade_receipts = self.grade_receipts.build_from_intake(
+                intake_res, active_rule, exclude_isolated=exclude_isolated
+            )
+            grade_dicts = {grade: receipt.to_dict() for grade, receipt in grade_receipts.items()}
+            payload["alloy_grades"] = grade_dicts
+            payload["grades"] = grade_dicts
+            payload["grade_receipts"] = [receipt.to_dict() for receipt in grade_receipts.values()]
+            payload["grade_order"] = list(grade_receipts.keys())
+            payload["grade_count"] = len(grade_receipts)
+            payload["multi_grade"] = len(grade_receipts) > 1
+
+            # Phase 2b: shift-aware receipt issuance decision with written basis.
+            decision_context = self._build_decision_context(
+                receipt_mode=receipt_mode,
+                receipt_context=receipt_context,
+                now_ms=now_ms,
+                intake_active_count=len(intake_res.active_records),
+                grade_count=len(grade_receipts),
+            )
+            decision = self.receipt_policy.decide(decision_context).to_dict()
+            payload["receipt_decision"] = decision
+            payload["issuance_decision"] = decision
+            payload["decision"] = decision
+
+            # Phase 2c: pure rule-snapshot-pinned trial calculation. It never
+            # reads or mutates the active production rule/state, so the in-
+            # production advice above stays exactly as it was before the feature.
+            effective_trial_rule = (
+                trial_rule if trial_rule is not None else self._default_trial_rule
+            )
+            if effective_trial_rule is not None:
+                candidate = coerce_rule(effective_trial_rule)
+                trial = self.grade_receipts.compute_trial_from_intake(intake_res, candidate)
+                trial_dict = trial.to_dict()
+                payload["trial"] = trial_dict
+                payload["trial_result"] = trial_dict
+                payload["trial_calculation"] = trial_dict
+
             self.db.commit_batch(
                 commit_key=commit_key,
                 epoch_version=active_rule.epoch_version,
@@ -128,6 +210,32 @@ class SmeltingCoordinator:
                 response_payload=payload,
             )
             return payload
+
+    def _build_decision_context(
+        self,
+        *,
+        receipt_mode: str,
+        receipt_context: Mapping[str, Any] | None,
+        now_ms: int | None,
+        intake_active_count: int,
+        grade_count: int,
+    ) -> ReceiptDecisionContext:
+        """Merge request-level issuance options into a deterministic policy context."""
+        overrides: dict[str, Any] = dict(receipt_context or {})
+        mode = str(receipt_mode or "auto").strip().lower()
+        if mode not in ("auto", "merged", "split"):
+            raise ValueError(f"receipt_mode must be one of auto/merged/split, got {receipt_mode!r}")
+        if mode in ("merged", "split") and "force_mode" not in overrides:
+            overrides["force_mode"] = mode
+        if now_ms is not None:
+            overrides["now_ms"] = int(now_ms)
+        overrides.setdefault("now_ms", int(time.time() * 1000))
+        overrides.setdefault("pending_records", intake_active_count)
+        overrides.setdefault("grade_count", grade_count)
+        # A synchronous /taps submission is a complete report unless the caller
+        # explicitly models a coalescing micro-batch workflow.
+        overrides.setdefault("complete", True)
+        return ReceiptDecisionContext.from_mapping(overrides)
 
     def retract_committed_batch(
         self,
@@ -251,6 +359,236 @@ class SmeltingCoordinator:
                 "snapshots": [s.to_dict() for s in trail.snapshots],
             }
 
+    # ------------------------------------------------------- phase 2 contracts
+
+    def run_trial_calculation(
+        self,
+        records: Sequence[CrucibleTapRecord],
+        watermark_ms: int,
+        trial_rule: SmeltEpochRule | Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Compute a pure trial receipt under an explicit candidate rule snapshot."""
+        with self._lock:
+            active_rule = self.db.get_active_rule()
+            trial = self.grade_receipts.compute_trial(records, watermark_ms, trial_rule)
+            return {
+                "trial": trial.to_dict(),
+                "active_epoch_version": active_rule.epoch_version,
+                "active_rule": active_rule.to_dict(),
+            }
+
+    def decide_receipt_issuance(self, context_payload: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Evaluate the shift-aware receipt issuance policy for a context mapping."""
+        context = ReceiptDecisionContext.from_mapping(context_payload)
+        return self.receipt_policy.decide(context).to_dict()
+
+    def run_grade_equivalence(
+        self,
+        records: Sequence[CrucibleTapRecord],
+        watermark_ms: int,
+        rule: SmeltEpochRule | None = None,
+    ) -> dict[str, Any]:
+        """Verify interleaved mixed-grade receipts equal per-grade separate full batches."""
+        with self._lock:
+            active_rule = rule or self.db.get_active_rule()
+            report = self.grade_receipts.verify_equivalence(records, watermark_ms, active_rule)
+            return report.to_dict()
+
+    # Descriptive aliases for the grade parity entry point.
+    run_mixed_grade_equivalence = run_grade_equivalence
+    grade_parity = run_grade_equivalence
+
+    def plan_shift_receipts(self, observations: Sequence[Mapping[str, Any] | BatchObservation]) -> dict[str, Any]:
+        """Plan merged-early vs split-review receipts across near-shift observations."""
+        normalized: list[BatchObservation] = []
+        fields = set(BatchObservation.__dataclass_fields__.keys())  # type: ignore[attr-defined]
+        for obs in observations:
+            if isinstance(obs, BatchObservation):
+                normalized.append(obs)
+            else:
+                normalized.append(BatchObservation(**{k: v for k, v in dict(obs).items() if k in fields}))
+        plans = self.shift_planner.plan(normalized)
+        return {"plans": [plan.to_dict() for plan in plans]}
+
+    def run_phase2_verification(self) -> dict[str, Any]:
+        """End-to-end narrative check: grade parity, pinned trial, rollback replay, policy."""
+        wm = 1_700_030_000_000
+        t0 = 1_700_040_000_000
+        records = generate_multi_grade_taps(
+            count=36,
+            watermark_ms=wm,
+            seed=2611,
+            grades=("AZ91D", "AM60B"),
+            include_purge_pads=6,
+            include_future=2,
+        )
+        active_rule = self.db.get_active_rule()
+        candidate = SmeltEpochRule(
+            epoch_version=2,
+            flux_clip_norm=1.6,
+            oxide_alert_ceiling=38.0,
+            decay_factor=0.72,
+            step_rate=0.055,
+            weight_temp=12.0,
+            status="TRIAL",
+            reason="phase2_new_regulation",
+        )
+
+        equivalence = self.grade_receipts.verify_equivalence(records, wm, active_rule)
+
+        receipt = self.submit_tap_batch(
+            "phase2-mixed-grade-receipt",
+            records,
+            wm,
+            trial_rule=candidate,
+            now_ms=t0 - 4 * 60_000,
+            receipt_context={"shift_change_at_ms": t0, "traceability_required": False},
+        )
+        original_trial_digest = str(receipt["trial"]["trial_digest"])
+
+        # Production advice must match the independent active-rule grade pipeline
+        # and must be independent of the candidate trial rule.
+        baseline_receipts = self.grade_receipts.build_mixed_receipts(records, wm, active_rule)
+        production_matches = True
+        trial_differs = False
+        for grade, grade_dict in receipt["alloy_grades"].items():
+            baseline = baseline_receipts[grade]
+            if list(grade_dict["flux_weights"]) != list(baseline.flux_weights):
+                production_matches = False
+            if list(grade_dict["grad_vector"]) != list(baseline.mean_grad):
+                production_matches = False
+            trial_grade = receipt["trial"]["alloy_grades"][grade]
+            if (
+                max(
+                    abs(a - b)
+                    for a, b in zip(trial_grade["flux_weights"], grade_dict["flux_weights"])
+                ) > 1e-9
+                or max(
+                    abs(a - b)
+                    for a, b in zip(trial_grade["grad_vector"], grade_dict["grad_vector"])
+                ) > 1e-9
+            ):
+                trial_differs = True
+
+        # A concurrent-style epoch go-live + rollback between report and replay.
+        publish_res = self.publish_epoch(
+            expected_version=active_rule.epoch_version,
+            flux_clip_norm=candidate.flux_clip_norm,
+            oxide_alert_ceiling=candidate.oxide_alert_ceiling,
+            decay_factor=candidate.decay_factor,
+            step_rate=candidate.step_rate,
+            weight_temp=candidate.weight_temp,
+            reason="phase2_new_regulation_go_live",
+        )
+        published_epoch = int(publish_res["rule"]["epoch_version"])
+        rollback_res = self.rollback_epoch(
+            target_epoch=active_rule.epoch_version,
+            expected_version=published_epoch,
+            reason="phase2_concurrent_rollback",
+        )
+        rollback_epoch_version = int(rollback_res["rule"]["epoch_version"])
+
+        reproduced = self.grade_receipts.reproduce_trial(records, wm, candidate)
+        reproduced_after_rollback = reproduced.trial_digest == original_trial_digest
+
+        replayed = self.submit_tap_batch(
+            "phase2-mixed-grade-receipt",
+            records,
+            wm,
+            trial_rule=candidate,
+        )
+        idempotent_replay = bool(replayed["idempotent_replay"])
+        replay_digest_match = str(replayed["trial"]["trial_digest"]) == original_trial_digest
+        stored = self.db.get_commit("phase2-mixed-grade-receipt")
+        stored_digest_match = (
+            stored is not None
+            and str(stored.response_payload["trial"]["trial_digest"]) == original_trial_digest
+        )
+
+        # Receipt issuance policy scenarios with explicit written basis.
+        scenario_specs = {
+            "near_shift_merged_early": ReceiptDecisionContext(
+                now_ms=t0, shift_change_at_ms=t0 + 120_000, pending_records=30, grade_count=2, complete=False
+            ),
+            "shift_reached_flush": ReceiptDecisionContext(
+                now_ms=t0 + 60_000, shift_change_at_ms=t0, pending_records=30, grade_count=2, complete=False
+            ),
+            "deviation_review_split": ReceiptDecisionContext(
+                now_ms=t0, pending_records=30, grade_count=2, traceability_required=True
+            ),
+            "far_from_shift_defer": ReceiptDecisionContext(
+                now_ms=t0, shift_change_at_ms=t0 + 2 * 3_600_000, pending_records=2, grade_count=2, complete=False
+            ),
+            "operator_force_split": ReceiptDecisionContext(
+                now_ms=t0, force_mode="split", pending_records=30, grade_count=2
+            ),
+        }
+        policy_scenarios = {
+            name: self.receipt_policy.decide(ctx).to_dict() for name, ctx in scenario_specs.items()
+        }
+        policy_ok = (
+            policy_scenarios["near_shift_merged_early"]["mode"] == "merged"
+            and "shift_change_approaching" in policy_scenarios["near_shift_merged_early"]["reason_codes"]
+            and policy_scenarios["shift_reached_flush"]["decision"] == "issue"
+            and policy_scenarios["deviation_review_split"]["mode"] == "split"
+            and "split_batch_traceability" in policy_scenarios["deviation_review_split"]["reason_codes"]
+            and policy_scenarios["far_from_shift_defer"]["decision"] == "defer"
+            and policy_scenarios["operator_force_split"]["mode"] == "split"
+        )
+
+        observations = [
+            BatchObservation("shift-micro-01", t0 - 20 * 60_000, 4, 2, ("AZ91D", "AM60B"), False, t0),
+            BatchObservation("shift-micro-02", t0 - 4 * 60_000, 6, 2, ("AZ91D", "AM60B"), False, t0),
+            BatchObservation(
+                "review-batch-03", t0 - 3 * 60_000, 5, 1, ("AM60B",), True, t0, True
+            ),
+        ]
+        plans = self.shift_planner.plan(observations, now_ms=t0)
+        shift_plan = [plan.to_dict() for plan in plans]
+        planner_ok = (
+            len(plans) == 2
+            and plans[0].mode == "merged"
+            and plans[0].commit_keys == ("shift-micro-01", "shift-micro-02")
+            and plans[1].mode == "split"
+            and plans[1].commit_keys == ("review-batch-03",)
+        )
+
+        grade_bench = self.grade_receipts.run_grade_bench(total_items=240, batch_count=4, grade_count=2)
+
+        passed = (
+            equivalence.passed
+            and production_matches
+            and reproduced_after_rollback
+            and idempotent_replay
+            and replay_digest_match
+            and stored_digest_match
+            and policy_ok
+            and planner_ok
+            and rollback_epoch_version == active_rule.epoch_version
+            and grade_bench.linear_memory_ok
+        )
+        return {
+            "passed": bool(passed),
+            "schema": "phase2-grade-trial-receipt/v1",
+            "grade_equivalence": equivalence.to_dict(),
+            "trial_reproducibility": {
+                "original_trial_digest": original_trial_digest,
+                "candidate_rule": candidate.to_dict(),
+                "published_epoch": published_epoch,
+                "rollback_epoch_version": rollback_epoch_version,
+                "reproduced_after_rollback": reproduced_after_rollback,
+                "idempotent_replay_after_rollback": idempotent_replay,
+                "replay_digest_match": replay_digest_match,
+                "stored_receipt_digest_match": stored_digest_match,
+                "production_advice_matches_active_baseline": production_matches,
+                "trial_differs_from_production": bool(trial_differs),
+            },
+            "receipt_decision_default": receipt["receipt_decision"],
+            "policy_scenarios": policy_scenarios,
+            "shift_plan": shift_plan,
+            "grade_bench": grade_bench.to_dict(),
+        }
+
     def run_demo(self) -> dict[str, Any]:
         """Run an end-to-end synthetic magnesium refining batch alignment demo."""
         watermark_ms = 1_700_010_000_000
@@ -323,6 +661,10 @@ class SmeltingCoordinator:
             and retraction_exact
             and rollback_isolated
         )
+
+        phase2 = self.run_phase2_verification()
+        all_passed = all_passed and bool(phase2["passed"])
+
         return {
             "passed": all_passed,
             "five_mode_parity": parity.to_dict(),
@@ -331,6 +673,7 @@ class SmeltingCoordinator:
             "rollback_accumulator_isolated": rollback_isolated,
             "digest_after_a": digest_after_a,
             "digest_after_retract": retract_res["merged_digest"],
+            "phase2_grade_trial_receipt": phase2,
         }
 
     def close(self) -> None:
